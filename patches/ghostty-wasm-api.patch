@@ -93,7 +93,7 @@ index 000000000..c467102c3
 +    uint8_t width;
 +    uint16_t hyperlink_id;
 +    uint8_t grapheme_len;  /* Number of extra codepoints beyond first (0 = no grapheme) */
-+    uint8_t _pad;
++    uint8_t style_meta;  /* bit0 default fg, bit1 default bg, bits2-4 underline style */
 +} GhosttyCell;
 +
 +/** Cell flags */
@@ -782,7 +782,7 @@ index 000000000..73ae2e6fa
 +    width: u8,
 +    hyperlink_id: u16,
 +    grapheme_len: u8 = 0, // Number of extra codepoints beyond first
-+    _pad: u8 = 0,
++    style_meta: u8 = 0,
 +};
 +
 +/// Dirty state
@@ -1102,7 +1102,8 @@ index 000000000..73ae2e6fa
 +                .palette => |i| rs.colors.palette[i],
 +                .rgb => |rgb| rgb,
 +            };
-+            const bg: color.RGB = if (sty.bg(cell, &rs.colors.palette)) |rgb| rgb else rs.colors.background;
++            const bg_maybe = sty.bg(cell, &rs.colors.palette);
++            const bg: color.RGB = bg_maybe orelse rs.colors.background;
 +
 +            // Build flags
 +            var flags: u8 = 0;
@@ -1114,6 +1115,12 @@ index 000000000..73ae2e6fa
 +            if (sty.flags.invisible) flags |= 1 << 5;
 +            if (sty.flags.blink) flags |= 1 << 6;
 +            if (sty.flags.faint) flags |= 1 << 7;
++            var style_meta: u8 = 0;
++            switch (sty.fg_color) {
++                .none => style_meta |= 1 << 0,
++                else => {},
++            }
++            if (bg_maybe == null) style_meta |= 1 << 1;
 +
 +            // Get grapheme length if cell has grapheme data
 +            const grapheme_len: u8 = if (cell.hasGrapheme())
@@ -1137,6 +1144,7 @@ index 000000000..73ae2e6fa
 +                },
 +                .hyperlink_id = if (cell.hyperlink) 1 else 0,
 +                .grapheme_len = grapheme_len,
++                .style_meta = style_meta,
 +            };
 +            idx += 1;
 +        }
@@ -1294,7 +1302,8 @@ index 000000000..73ae2e6fa
 +            .palette => |i| rs.colors.palette[i],
 +            .rgb => |rgb| rgb,
 +        };
-+        const bg: color.RGB = if (sty.bg(cell, &rs.colors.palette)) |rgb| rgb else rs.colors.background;
++        const bg_maybe = sty.bg(cell, &rs.colors.palette);
++        const bg: color.RGB = bg_maybe orelse rs.colors.background;
 +        
 +        // Build flags
 +        var flags: u8 = 0;
@@ -1306,6 +1315,12 @@ index 000000000..73ae2e6fa
 +        if (sty.flags.invisible) flags |= 1 << 5;
 +        if (sty.flags.blink) flags |= 1 << 6;
 +        if (sty.flags.faint) flags |= 1 << 7;
++        var style_meta: u8 = 0;
++        switch (sty.fg_color) {
++            .none => style_meta |= 1 << 0,
++            else => {},
++        }
++        if (bg_maybe == null) style_meta |= 1 << 1;
 +
 +        // Get grapheme length if cell has grapheme data
 +        const grapheme_len: u8 = if (cell.hasGrapheme())
@@ -1329,6 +1344,7 @@ index 000000000..73ae2e6fa
 +            },
 +            .hyperlink_id = if (cell.hyperlink) 1 else 0,
 +            .grapheme_len = grapheme_len,
++            .style_meta = style_meta,
 +        };
 +    }
 +    return @intCast(cols);
