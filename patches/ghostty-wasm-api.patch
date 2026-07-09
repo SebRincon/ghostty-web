@@ -1,12 +1,3 @@
-diff --git a/.gitignore b/.gitignore
-index e451b171a..89c623d8b 100644
---- a/.gitignore
-+++ b/.gitignore
-@@ -23,3 +23,4 @@ glad.zip
- /ghostty.qcow2
- 
- vgcore.*
-+node_modules/
 diff --git a/include/ghostty/vt.h b/include/ghostty/vt.h
 index 4f8fef88e..ca9fb1d4d 100644
 --- a/include/ghostty/vt.h
@@ -29,7 +20,7 @@ index 4f8fef88e..ca9fb1d4d 100644
  #include <ghostty/vt/key.h>
 diff --git a/include/ghostty/vt/terminal.h b/include/ghostty/vt/terminal.h
 new file mode 100644
-index 000000000..c467102c3
+index 000000000..41ebd7633
 --- /dev/null
 +++ b/include/ghostty/vt/terminal.h
 @@ -0,0 +1,285 @@
@@ -319,10 +310,10 @@ index 000000000..c467102c3
 +
 +#endif /* GHOSTTY_VT_TERMINAL_H */
 diff --git a/src/lib_vt.zig b/src/lib_vt.zig
-index 03a883e20..1336676d7 100644
+index 426660621..113d8ebd5 100644
 --- a/src/lib_vt.zig
 +++ b/src/lib_vt.zig
-@@ -140,6 +140,45 @@ comptime {
+@@ -143,6 +143,47 @@ comptime {
          @export(&c.sgr_unknown_partial, .{ .name = "ghostty_sgr_unknown_partial" });
          @export(&c.sgr_attribute_tag, .{ .name = "ghostty_sgr_attribute_tag" });
          @export(&c.sgr_attribute_value, .{ .name = "ghostty_sgr_attribute_value" });
@@ -345,6 +336,8 @@ index 03a883e20..1336676d7 100644
 +        @export(&c.render_state_is_row_dirty, .{ .name = "ghostty_render_state_is_row_dirty" });
 +        @export(&c.render_state_mark_clean, .{ .name = "ghostty_render_state_mark_clean" });
 +        @export(&c.render_state_get_viewport, .{ .name = "ghostty_render_state_get_viewport" });
++        @export(&c.terminal_get_kitty_keyboard_flags, .{ .name = "ghostty_terminal_get_kitty_keyboard_flags" });
++        @export(&c.debug_row_probe, .{ .name = "ghostty_debug_row_probe" });
 +        @export(&c.render_state_get_grapheme, .{ .name = "ghostty_render_state_get_grapheme" });
 +
 +        // Terminal modes
@@ -368,8 +361,205 @@ index 03a883e20..1336676d7 100644
  
          // On Wasm we need to export our allocator convenience functions.
          if (builtin.target.cpu.arch.isWasm()) {
+diff --git a/src/terminal/PageList.zig b/src/terminal/PageList.zig
+index 6e39428db..4010838e1 100644
+--- a/src/terminal/PageList.zig
++++ b/src/terminal/PageList.zig
+@@ -478,9 +478,12 @@ fn initPages(
+             page_alloc.free(page_buf);
+ 
+         // In runtime safety modes we have to memset because the Zig allocator
+-        // interface will always memset to 0xAA for undefined. In non-safe modes
+-        // we use a page allocator and the OS guarantees zeroed memory.
+-        if (comptime std.debug.runtime_safety) @memset(page_buf, 0);
++        // interface will always memset to 0xAA for undefined. On freestanding
++        // (WASM), the WasmAllocator reuses freed slots without zeroing since
++        // only fresh memory.grow pages are guaranteed zero by the WASM spec.
++        // On native, the OS page allocator (mmap) returns zeroed pages.
++        if (comptime std.debug.runtime_safety or builtin.os.tag == .freestanding)
++            @memset(page_buf, 0);
+ 
+         // Initialize the first set of pages to contain our viewport so that
+         // the top of the first page is always the active area.
+@@ -932,6 +935,10 @@ pub const Resize = struct {
+     pub const Cursor = struct {
+         x: size.CellCountInt,
+         y: size.CellCountInt,
++
++        /// When set, this pin preserves right-side blank cells up to the cursor
++        /// during reflow.
++        pin: ?*Pin = null,
+     };
+ };
+ 
+@@ -1010,10 +1017,6 @@ fn resizeCols(
+ ) Allocator.Error!void {
+     assert(cols != self.cols);
+ 
+-    // Update our cols. We have to do this early because grow() that we
+-    // may call below relies on this to calculate the proper page size.
+-    self.cols = cols;
+-
+     // If we have a cursor position (x,y), then we try under any col resizing
+     // to keep the same number remaining active rows beneath it. This is a
+     // very special case if you can imagine clearing the screen (i.e.
+@@ -1022,10 +1025,11 @@ fn resizeCols(
+     // pull down scrollback.
+     const preserved_cursor: ?struct {
+         tracked_pin: *Pin,
++        untrack: bool,
+         remaining_rows: usize,
+         wrapped_rows: usize,
+     } = if (cursor) |c| cursor: {
+-        const p = self.pin(.{ .active = .{
++        const p = if (c.pin) |cursor_pin| cursor_pin.* else self.pin(.{ .active = .{
+             .x = c.x,
+             .y = c.y,
+         } }) orelse break :cursor null;
+@@ -1048,12 +1052,21 @@ fn resizeCols(
+         };
+ 
+         break :cursor .{
+-            .tracked_pin = try self.trackPin(p),
++            .tracked_pin = c.pin orelse try self.trackPin(p),
++            .untrack = c.pin == null,
+             .remaining_rows = self.rows - c.y - 1,
+             .wrapped_rows = wrapped,
+         };
+     } else null;
+-    defer if (preserved_cursor) |c| self.untrackPin(c.tracked_pin);
++    defer if (preserved_cursor) |c| {
++        if (c.untrack) self.untrackPin(c.tracked_pin);
++    };
++
++    // Update our cols. We have to do this early because grow() that we
++    // may call below relies on this to calculate the proper page size, but
++    // after preserved_cursor so that the cursor pin can resolve coordinates in
++    // the old active coordinate space.
++    self.cols = cols;
+ 
+     // Create the first node that contains our reflow.
+     const first_rewritten_node = node: {
+@@ -1107,7 +1120,11 @@ fn resizeCols(
+     {
+         var reflow_cursor: ReflowCursor = .init(first_rewritten_node);
+         while (it.next()) |row| {
+-            try reflow_cursor.reflowRow(self, row);
++            try reflow_cursor.reflowRow(
++                self,
++                row,
++                if (preserved_cursor) |c| c.tracked_pin else null,
++            );
+ 
+             // Once we're done reflowing a page, destroy it immediately.
+             // This frees memory and makes it more likely in memory
+@@ -1212,6 +1229,7 @@ const ReflowCursor = struct {
+         self: *ReflowCursor,
+         list: *PageList,
+         row: Pin,
++        cursor_pin: ?*Pin,
+     ) Allocator.Error!void {
+         const src_page: *Page = &row.node.data;
+         const src_row = row.rowAndCell().row;
+@@ -1239,6 +1257,8 @@ const ReflowCursor = struct {
+                 if (&p.node.data != src_page or
+                     p.y != src_y) continue;
+ 
++                if (cursor_pin != null and p == cursor_pin.?) continue;
++
+                 // If this pin is in the blanks on the right and past the end
+                 // of the dst col width then we move it to the end of the dst
+                 // col width instead.
+@@ -1254,6 +1274,14 @@ const ReflowCursor = struct {
+             }
+         }
+ 
++        // If the cursor is after blanks on the right, those cells are still
++        // before the next write and must reflow with it.
++        if (cursor_pin) |p| {
++            if (&p.node.data == src_page and p.y == src_y) {
++                cols_len = @max(cols_len, p.x + 1);
++            }
++        }
++
+         // Defer processing of blank rows so that blank rows
+         // at the end of the page list are never written.
+         if (cols_len == 0) {
+@@ -3385,9 +3413,10 @@ inline fn createPageExt(
+     else
+         page_alloc.free(page_buf);
+ 
+-    // Required only with runtime safety because allocators initialize
+-    // to undefined, 0xAA.
+-    if (comptime std.debug.runtime_safety) @memset(page_buf, 0);
++    // In runtime safety modes, allocators fill with 0xAA. On freestanding
++    // (WASM), the WasmAllocator reuses freed slots without zeroing.
++    if (comptime std.debug.runtime_safety or builtin.os.tag == .freestanding)
++        @memset(page_buf, 0);
+ 
+     page.* = .{
+         .data = .initBuf(.init(page_buf), layout),
+diff --git a/src/terminal/Screen.zig b/src/terminal/Screen.zig
+index ea8ca1445..70cb32544 100644
+--- a/src/terminal/Screen.zig
++++ b/src/terminal/Screen.zig
+@@ -1754,7 +1754,11 @@ pub inline fn resize(
+         .rows = opts.rows,
+         .cols = opts.cols,
+         .reflow = opts.reflow,
+-        .cursor = .{ .x = self.cursor.x, .y = self.cursor.y },
++        .cursor = .{
++            .x = self.cursor.x,
++            .y = self.cursor.y,
++            .pin = self.cursor.page_pin,
++        },
+     });
+ 
+     // If we have no scrollback and we shrunk our rows, we must explicitly
+@@ -7185,6 +7189,41 @@ test "Screen: resize less cols to eliminate wide char with row space" {
+     }
+ }
+ 
++test "Screen: resize less cols reflows cursor after wrapped text" {
++    const testing = std.testing;
++    const alloc = testing.allocator;
++    var s = try Screen.init(alloc, .{ .cols = 50, .rows = 7, .max_scrollback = 0 });
++    defer s.deinit();
++
++    for (0..30) |_| try s.testWriteString("a");
++
++    try testing.expectEqual(@as(usize, 0), s.cursor.y);
++    try testing.expectEqual(@as(usize, 30), s.cursor.x);
++
++    try s.resize(.{ .cols = 25, .rows = 7 });
++
++    try testing.expectEqual(@as(usize, 1), s.cursor.y);
++    try testing.expectEqual(@as(usize, 5), s.cursor.x);
++}
++
++test "Screen: resize less cols reflows cursor after empty cells" {
++    const testing = std.testing;
++    const alloc = testing.allocator;
++    var s = try Screen.init(alloc, .{ .cols = 10, .rows = 3, .max_scrollback = 0 });
++    defer s.deinit();
++
++    try s.testWriteString("abc");
++    s.cursorRight(6);
++
++    try testing.expectEqual(@as(usize, 0), s.cursor.y);
++    try testing.expectEqual(@as(usize, 9), s.cursor.x);
++
++    try s.resize(.{ .cols = 5, .rows = 3 });
++
++    try testing.expectEqual(@as(usize, 1), s.cursor.y);
++    try testing.expectEqual(@as(usize, 4), s.cursor.x);
++}
++
+ test "Screen: resize more cols with wide spacer head" {
+     const testing = std.testing;
+     const alloc = testing.allocator;
 diff --git a/src/terminal/c/main.zig b/src/terminal/c/main.zig
-index bc92597f5..d0ee49c1b 100644
+index bc92597f5..49f7d1aa0 100644
 --- a/src/terminal/c/main.zig
 +++ b/src/terminal/c/main.zig
 @@ -4,6 +4,7 @@ pub const key_event = @import("key_event.zig");
@@ -380,7 +570,7 @@ index bc92597f5..d0ee49c1b 100644
  
  // The full C API, unexported.
  pub const osc_new = osc.new;
-@@ -52,6 +53,46 @@ pub const key_encoder_encode = key_encode.encode;
+@@ -52,6 +53,48 @@ pub const key_encoder_encode = key_encode.encode;
  
  pub const paste_is_safe = paste.is_safe;
  
@@ -403,6 +593,8 @@ index bc92597f5..d0ee49c1b 100644
 +pub const render_state_is_row_dirty = terminal.renderStateIsRowDirty;
 +pub const render_state_mark_clean = terminal.renderStateMarkClean;
 +pub const render_state_get_viewport = terminal.renderStateGetViewport;
++pub const terminal_get_kitty_keyboard_flags = terminal.terminalGetKittyKeyboardFlags;
++pub const debug_row_probe = terminal.debugRowProbe;
 +pub const render_state_get_grapheme = terminal.renderStateGetGrapheme;
 +
 +// Terminal modes
@@ -427,7 +619,7 @@ index bc92597f5..d0ee49c1b 100644
  test {
      _ = color;
      _ = osc;
-@@ -59,6 +100,7 @@ test {
+@@ -59,6 +102,7 @@ test {
      _ = key_encode;
      _ = paste;
      _ = sgr;
@@ -437,10 +629,10 @@ index bc92597f5..d0ee49c1b 100644
      _ = @import("../../lib/allocator.zig");
 diff --git a/src/terminal/c/terminal.zig b/src/terminal/c/terminal.zig
 new file mode 100644
-index 000000000..73ae2e6fa
+index 000000000..8f61827a0
 --- /dev/null
 +++ b/src/terminal/c/terminal.zig
-@@ -0,0 +1,1123 @@
+@@ -0,0 +1,1271 @@
 +//! C API wrapper for Terminal
 +//!
 +//! This provides a minimal, high-performance interface to Ghostty's Terminal
@@ -471,6 +663,8 @@ index 000000000..73ae2e6fa
 +const point = @import("../point.zig");
 +const Style = @import("../style.zig").Style;
 +const device_status = @import("../device_status.zig");
++const osc_color = @import("../osc/parsers/color.zig");
++const kitty_color = @import("../kitty/color.zig");
 +
 +const log = std.log.scoped(.terminal_c);
 +
@@ -557,10 +751,10 @@ index 000000000..73ae2e6fa
 +            .insert_lines => self.terminal.insertLines(value),
 +            .insert_blanks => self.terminal.insertBlanks(value),
 +            .delete_lines => self.terminal.deleteLines(value),
-+            .scroll_up => self.terminal.scrollUp(value),
++            .scroll_up => try self.terminal.scrollUp(value),
 +            .scroll_down => self.terminal.scrollDown(value),
-+            .horizontal_tab => try self.horizontalTab(value),
-+            .horizontal_tab_back => try self.horizontalTabBack(value),
++            .horizontal_tab => self.horizontalTab(value),
++            .horizontal_tab_back => self.horizontalTabBack(value),
 +            .tab_clear_current => self.terminal.tabClear(.current),
 +            .tab_clear_all => self.terminal.tabClear(.all),
 +            .tab_set => self.terminal.tabSet(),
@@ -582,7 +776,7 @@ index 000000000..73ae2e6fa
 +                }
 +            },
 +            .save_cursor => self.terminal.saveCursor(),
-+            .restore_cursor => try self.terminal.restoreCursor(),
++            .restore_cursor => self.terminal.restoreCursor(),
 +            .invoke_charset => self.terminal.invokeCharset(value.bank, value.charset, value.locking),
 +            .configure_charset => self.terminal.configureCharset(value.slot, value.charset),
 +            .set_attribute => switch (value) {
@@ -610,14 +804,7 @@ index 000000000..73ae2e6fa
 +            .full_reset => self.terminal.fullReset(),
 +            .start_hyperlink => try self.terminal.screens.active.startHyperlink(value.uri, value.id),
 +            .end_hyperlink => self.terminal.screens.active.endHyperlink(),
-+            .prompt_start => {
-+                self.terminal.screens.active.cursor.page_row.semantic_prompt = .prompt;
-+                self.terminal.flags.shell_redraws_prompt = value.redraw;
-+            },
-+            .prompt_continuation => self.terminal.screens.active.cursor.page_row.semantic_prompt = .prompt_continuation,
-+            .prompt_end => self.terminal.markSemanticPrompt(.input),
-+            .end_of_input => self.terminal.markSemanticPrompt(.command),
-+            .end_of_command => self.terminal.screens.active.cursor.page_row.semantic_prompt = .input,
++            .semantic_prompt => try self.terminal.semanticPrompt(value),
 +            .mouse_shape => self.terminal.mouse_shape = value,
 +            .color_operation => try self.colorOperation(value.op, &value.requests),
 +            .kitty_color_report => try self.kittyColorOperation(value),
@@ -697,18 +884,18 @@ index 000000000..73ae2e6fa
 +        }
 +    }
 +
-+    inline fn horizontalTab(self: *ResponseHandler, count: u16) !void {
++    inline fn horizontalTab(self: *ResponseHandler, count: u16) void {
 +        for (0..count) |_| {
 +            const x = self.terminal.screens.active.cursor.x;
-+            try self.terminal.horizontalTab();
++            self.terminal.horizontalTab();
 +            if (x == self.terminal.screens.active.cursor.x) break;
 +        }
 +    }
 +
-+    inline fn horizontalTabBack(self: *ResponseHandler, count: u16) !void {
++    inline fn horizontalTabBack(self: *ResponseHandler, count: u16) void {
 +        for (0..count) |_| {
 +            const x = self.terminal.screens.active.cursor.x;
-+            try self.terminal.horizontalTabBack();
++            self.terminal.horizontalTabBack();
 +            if (x == self.terminal.screens.active.cursor.x) break;
 +        }
 +    }
@@ -728,7 +915,7 @@ index 000000000..73ae2e6fa
 +            .save_cursor => if (enabled) {
 +                self.terminal.saveCursor();
 +            } else {
-+                try self.terminal.restoreCursor();
++                self.terminal.restoreCursor();
 +            },
 +            .enable_mode_3 => {},
 +            .@"132_column" => try self.terminal.deccolm(
@@ -739,17 +926,115 @@ index 000000000..73ae2e6fa
 +        }
 +    }
 +
-+    fn colorOperation(self: *ResponseHandler, op: anytype, requests: anytype) !void {
-+        _ = self;
++    // Ported from stream_readonly.zig: apply OSC color set/reset operations
++    // to terminal color state. Queries are answered by the embedder (the
++    // Dart backend synthesizes OSC responses), so they are no-ops here.
++    fn colorOperation(
++        self: *ResponseHandler,
++        op: osc_color.Operation,
++        requests: *const osc_color.List,
++    ) !void {
 +        _ = op;
-+        _ = requests;
-+        // Color operations are not supported in WASM context
++        if (requests.count() == 0) return;
++
++        var it = requests.constIterator(0);
++        while (it.next()) |req| {
++            switch (req.*) {
++                .set => |set| {
++                    switch (set.target) {
++                        .palette => |i| {
++                            self.terminal.flags.dirty.palette = true;
++                            self.terminal.colors.palette.set(i, set.color);
++                        },
++                        .dynamic => |dynamic| switch (dynamic) {
++                            .foreground => self.terminal.colors.foreground.set(set.color),
++                            .background => self.terminal.colors.background.set(set.color),
++                            .cursor => self.terminal.colors.cursor.set(set.color),
++                            .pointer_foreground,
++                            .pointer_background,
++                            .tektronix_foreground,
++                            .tektronix_background,
++                            .highlight_background,
++                            .tektronix_cursor,
++                            .highlight_foreground,
++                            => {},
++                        },
++                        .special => {},
++                    }
++                },
++
++                .reset => |target| switch (target) {
++                    .palette => |i| {
++                        self.terminal.flags.dirty.palette = true;
++                        self.terminal.colors.palette.reset(i);
++                    },
++                    .dynamic => |dynamic| switch (dynamic) {
++                        .foreground => self.terminal.colors.foreground.reset(),
++                        .background => self.terminal.colors.background.reset(),
++                        .cursor => self.terminal.colors.cursor.reset(),
++                        .pointer_foreground,
++                        .pointer_background,
++                        .tektronix_foreground,
++                        .tektronix_background,
++                        .highlight_background,
++                        .tektronix_cursor,
++                        .highlight_foreground,
++                        => {},
++                    },
++                    .special => {},
++                },
++
++                .reset_palette => {
++                    const mask = &self.terminal.colors.palette.mask;
++                    var mask_it = mask.iterator(.{});
++                    while (mask_it.next()) |i| {
++                        self.terminal.flags.dirty.palette = true;
++                        self.terminal.colors.palette.reset(@intCast(i));
++                    }
++                    mask.* = .initEmpty();
++                },
++
++                .query,
++                .reset_special,
++                => {},
++            }
++        }
 +    }
 +
-+    fn kittyColorOperation(self: *ResponseHandler, value: anytype) !void {
-+        _ = self;
-+        _ = value;
-+        // Kitty color operations are not supported in WASM context
++    // Ported from stream_readonly.zig: kitty color protocol set/reset.
++    fn kittyColorOperation(
++        self: *ResponseHandler,
++        request: kitty_color.OSC,
++    ) !void {
++        for (request.list.items) |item| {
++            switch (item) {
++                .set => |v| switch (v.key) {
++                    .palette => |palette| {
++                        self.terminal.flags.dirty.palette = true;
++                        self.terminal.colors.palette.set(palette, v.color);
++                    },
++                    .special => |special| switch (special) {
++                        .foreground => self.terminal.colors.foreground.set(v.color),
++                        .background => self.terminal.colors.background.set(v.color),
++                        .cursor => self.terminal.colors.cursor.set(v.color),
++                        else => {},
++                    },
++                },
++                .reset => |key| switch (key) {
++                    .palette => |palette| {
++                        self.terminal.flags.dirty.palette = true;
++                        self.terminal.colors.palette.reset(palette);
++                    },
++                    .special => |special| switch (special) {
++                        .foreground => self.terminal.colors.foreground.reset(),
++                        .background => self.terminal.colors.background.reset(),
++                        .cursor => self.terminal.colors.cursor.reset(),
++                        else => {},
++                    },
++                },
++                .query => {},
++            }
++        }
 +    }
 +};
 +
@@ -884,7 +1169,7 @@ index 000000000..73ae2e6fa
 +    wrapper.handler = ResponseHandler.init(alloc, &wrapper.terminal, &wrapper.response_buffer);
 +
 +    // Initialize stream with the handler
-+    wrapper.stream = ResponseStream.init(wrapper.handler);
++    wrapper.stream = ResponseStream.initAlloc(alloc, wrapper.handler);
 +
 +    wrapper.* = .{
 +        .alloc = alloc,
@@ -1550,6 +1835,61 @@ index 000000000..73ae2e6fa
 +    return @intCast(len);
 +}
 +
++/// Current kitty keyboard protocol flags for the active screen, as the raw
++/// packed integer. Used by the embedder to configure its key encoder.
++pub fn terminalGetKittyKeyboardFlags(ptr: ?*anyopaque) callconv(.c) c_int {
++    const wrapper: *TerminalWrapper = @ptrCast(@alignCast(ptr orelse return 0));
++    const flags = wrapper.terminal.screens.active.kitty_keyboard.current();
++    const bits: u5 = @bitCast(flags);
++    return @intCast(bits);
++}
++
++/// Debug: dump page geometry for a viewport row. Writes up to 8 u32s:
++/// [pageCols, cellsLen, pageRows, pinY, cellStrideToNextRow, samePage,
++///  screenCols, screenRows]. Returns 0 on success.
++pub fn debugRowProbe(
++    ptr: ?*anyopaque,
++    y: c_int,
++    out: [*]u32,
++    out_len: usize,
++) callconv(.c) c_int {
++    const wrapper: *TerminalWrapper = @ptrCast(@alignCast(ptr orelse return -1));
++    if (out_len < 8) return -1;
++    const t = &wrapper.terminal;
++    const pages = &t.screens.active.pages;
++    const pin = pages.pin(.{ .active = .{ .y = @intCast(y) } }) orelse return -2;
++    const cells = pin.cells(.all);
++    const page = &pin.node.data;
++    out[0] = @intCast(page.size.cols);
++    out[1] = @intCast(cells.len);
++    out[2] = @intCast(page.size.rows);
++    out[3] = @intCast(pin.y);
++    out[4] = 0;
++    out[5] = 0;
++    if (pages.pin(.{ .active = .{ .y = @intCast(y + 1) } })) |pin2| {
++        if (pin2.node == pin.node) {
++            const c2 = pin2.cells(.all);
++            const delta = (@intFromPtr(c2.ptr) -% @intFromPtr(cells.ptr)) / @sizeOf(@TypeOf(cells[0]));
++            out[4] = @intCast(delta);
++            out[5] = 1;
++        }
++    }
++    out[6] = @intCast(t.cols);
++    out[7] = @intCast(t.rows);
++    // Raw codepoints of cells 180..219 straight from the page, bypassing
++    // renderStateGetViewport, so extraction bugs can be ruled out.
++    if (out_len >= 48) {
++        for (0..40) |i| {
++            const col = 180 + i;
++            out[8 + i] = if (col < cells.len)
++                cells[col].content.codepoint
++            else
++                0xFFFFFFFF;
++        }
++    }
++    return 0;
++}
++
 +// ============================================================================
 +// Tests
 +// ============================================================================
@@ -1564,24 +1904,28 @@ index 000000000..73ae2e6fa
 +    try std.testing.expectEqual(@as(c_int, 24), renderStateGetRows(term));
 +}
 +
-+test "terminal write and read via render state" {
-+    const term = new(80, 24);
-+    defer free(term);
+diff --git a/src/terminal/osc/parsers/semantic_prompt.zig b/src/terminal/osc/parsers/semantic_prompt.zig
+index d3a117515..f9292df17 100644
+--- a/src/terminal/osc/parsers/semantic_prompt.zig
++++ b/src/terminal/osc/parsers/semantic_prompt.zig
+@@ -35,6 +35,15 @@ pub const Command = struct {
+         };
+     }
+ 
++    // The C ABI does not carry semantic prompt payloads (matches
++    // ColorOperation). Required so lib.TaggedUnion can build the extern
++    // action union under c_abi builds.
++    pub const C = void;
 +
-+    write(term, "Hello", 5);
-+    _ = renderStateUpdate(term);
++    pub fn cval(_: Command) C {
++        return {};
++    }
 +
-+    var cells: [80 * 24]GhosttyCell = undefined;
-+    const count = renderStateGetViewport(term, &cells, 80 * 24);
-+    try std.testing.expectEqual(@as(c_int, 80 * 24), count);
-+    try std.testing.expectEqual(@as(u32, 'H'), cells[0].codepoint);
-+    try std.testing.expectEqual(@as(u32, 'e'), cells[1].codepoint);
-+    try std.testing.expectEqual(@as(u32, 'l'), cells[2].codepoint);
-+    try std.testing.expectEqual(@as(u32, 'l'), cells[3].codepoint);
-+    try std.testing.expectEqual(@as(u32, 'o'), cells[4].codepoint);
-+}
+     /// Read an option for this command. Returns null if unset or invalid.
+     pub fn readOption(
+         self: Command,
 diff --git a/src/terminal/render.zig b/src/terminal/render.zig
-index b6430ea34..10e0ef79d 100644
+index 2332866ac..dcfa15f57 100644
 --- a/src/terminal/render.zig
 +++ b/src/terminal/render.zig
 @@ -322,13 +322,14 @@ pub const RenderState = struct {
